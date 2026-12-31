@@ -328,7 +328,23 @@ def display_text(arr, REASON=""):
         lcd.write_string(padding)  # Clear not defined lines
 
 
-while True:
+def run_callback(event, *args):
+    """Keep the same handling of missing or outdated callbacks for every event."""
+    callback = getattr(callbacks, event, None)
+    if callback is None:
+        logging.debug("No callback defined for event %s", event)
+        return
+    try:
+        callback(*args)
+    except NameError:
+        logging.debug("No callback defined for event %s", event)
+    except TypeError:
+        logging.exception(
+            "Your callback may be malformed or outdated as probably the parameters mismatch"
+        )
+
+
+def wait_for_power():
     makerspaceapi.api.flush_pending_ends()
     lock_machine()
     set_alarm(0)
@@ -336,6 +352,7 @@ while True:
     if notify is not None:
         notify.setLoggedIn(False)
         notify.setRemaining(0)
+
     if not machine_is_on:
         if notify is not None:
             notify.setPower(False)
@@ -350,315 +367,223 @@ while True:
                 last_flush = time.time()
             time.sleep(0.5)
         logging.info("Machine switched on")
-        try:
-            callbacks.machine_turn_on()
-        except NameError:
-            logging.debug("No callback defined for event machine_turn_on")
-        except TypeError:
-            logging.exception(
-                "Your callback may be malformed or outdated as probably the parameters mismatch"
-            )
+        run_callback("machine_turn_on")
     if notify is not None:
         notify.setPower(True)
+
+
+def wait_for_card():
+    display_text(lang.MACHINE_READY)
+    lcd.backlight_enabled = True
+    while machine_is_on:
+        read_uid = read_tag()
+        if read_uid is not None:
+            return read_uid
+        time.sleep(0.05)
+    return None
+
+
+def check_access(session, access):
+    """Explain a rejected card or prepare the prices for the login prompt."""
+    global price_once, price_minute
+    if username is None:
+        logging.info("Card %d is unknown", uid)
+        run_callback("card_unknown", uid)
+        display_text(lang.CARD_UNKNOWN)
+    elif access == "out_of_order":
+        logging.info("Machine is out of order, card %d rejected", uid)
+        run_callback("card_out_of_order", uid, username)
+        display_text(lang.OUT_OF_ORDER, REASON=session.out_of_order_reason or "")
+    elif access == "terms_required":
+        logging.info("Card %d has not accepted the terms of use", uid)
+        run_callback("card_terms_required", uid, username)
+        display_text(lang.TERMS_REQUIRED)
+    elif access != "authorized":
+        logging.info("Card %d is unauthorized to use this machine", uid)
+        run_callback("card_unauthorized", uid, username)
+        display_text(lang.CARD_UNAUTHORIZED)
+    else:
+        run_callback("card_authorized", uid, username)
+        price_once, price_minute = session.get_rate(PRICE_ONCE, PRICE_MINUTE)
+        if price_once is None:
+            price_once = PRICE_ONCE
+        if price_minute is None:
+            price_minute = PRICE_MINUTE
+        if session.can_create_session():
+            return True
+        logging.info("Credit of %d is too low to use machine", uid)
+        run_callback("credit_too_low", uid, username)
+        display_text(lang.CREDIT_TOO_LOW)
+    countdown(TIMEOUT_SEC)
+    return False
+
+
+def confirm_login(session):
+    global do_cancel, do_confirm
+    display_text(lang.LOGIN)
+    do_cancel = False
+    do_confirm = False
+    set_button_leds(True, True)
+    while machine_is_on:
+        if do_cancel:
+            logging.debug("Login was cancelled")
+            return False
+        if do_confirm:
+            set_button_leds(False, True)
+            if session.create_session(PRICE_ONCE, PRICE_MINUTE):
+                return True
+            run_callback("user_login_failed", uid, username)
+            return False
+        time.sleep(0.3)
+    return False
+
+
+def start_session():
+    global job_started, job_active, last_state_change
+    run_callback("user_login", uid, username)
+    if notify is not None:
+        notify.setLoggedIn(True)
+    if job_is_running:
+        if job_started == 0:
+            job_started = time.time()
+        if job_active:  # still set from last session
+            run_callback("job_resume", uid, username)
+    else:
+        job_active = False
+    logging.info("Machine is unlocked by %d", uid)
+    unlock_machine()
+    last_state_change = time.time()
+
+
+def wait_for_login():
+    """Return a confirmed session, or return to the locked cycle on power/API loss."""
+    global uid, username, credit, job_is_running
     while machine_is_on and not session_active and not OVERRIDE:
-        display_text(lang.MACHINE_READY)
-        lcd.backlight_enabled = True
-        read_uid = None
-        while machine_is_on and read_uid == None:
-            read_uid = read_tag()
-            if read_uid is None:
-                time.sleep(0.05)
+        read_uid = wait_for_card()
         if read_uid is None or not machine_is_on:
             break
         uid = read_uid
-        try:
-            callbacks.card_scan(uid)
-        except NameError:
-            logging.debug("No callback defined for event card_scan")
-        except TypeError:
-            logging.exception(
-                "Your callback may be malformed or outdated as probably the parameters mismatch"
-            )
+        run_callback("card_scan", uid)
         makerspaceapi.api.flush_pending_ends()
         try:
             session = makerspaceapi.api(uid)
             username, credit = session.get_user_info()
             access = session.access_state()
         except Exception:
-            # Includes makerspaceapi.ApiUnavailable: an unreachable API must
-            # never be shown as "unknown card" or "not authorized".
+            # An unreachable API must never be shown as an unknown or rejected card.
             display_text(lang.DB_UNAVAILABLE)
             countdown(TIMEOUT_SEC)
             break
         try:
             job_is_running = GPIO.input(MACHINE_STATE) != INVERT_STATE
         except NameError:
-            job_is_running = False  # No pin for machine state defined, always assume no job is active
+            job_is_running = False  # No pin for machine state defined
         if notify is not None:
             notify.setState(job_is_running)
-        if username is None:
-            logging.info("Card %d is unknown", uid)
-            try:
-                callbacks.card_unknown(uid)
-            except NameError:
-                logging.debug("No callback defined for event card_unknown")
-            except TypeError:
-                logging.exception(
-                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                )
-            display_text(lang.CARD_UNKNOWN)
-            countdown(TIMEOUT_SEC)
-        elif access == "out_of_order":
-            logging.info("Machine is out of order, card %d rejected", uid)
-            try:
-                callbacks.card_out_of_order(uid, username)
-            except NameError:
-                logging.debug("No callback defined for event card_out_of_order")
-            except TypeError:
-                logging.exception(
-                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                )
-            reason = session.out_of_order_reason or ""
-            display_text(lang.OUT_OF_ORDER, REASON=reason)
-            countdown(TIMEOUT_SEC)
-        elif access == "terms_required":
-            logging.info("Card %d has not accepted the terms of use", uid)
-            try:
-                callbacks.card_terms_required(uid, username)
-            except NameError:
-                logging.debug("No callback defined for event card_terms_required")
-            except TypeError:
-                logging.exception(
-                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                )
-            display_text(lang.TERMS_REQUIRED)
-            countdown(TIMEOUT_SEC)
-        elif access != "authorized":
-            logging.info("Card %d is unauthorized to use this machine", uid)
-            try:
-                callbacks.card_unauthorized(uid, username)
-            except NameError:
-                logging.debug("No callback defined for event card_unauthorized")
-            except TypeError:
-                logging.exception(
-                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                )
-            display_text(lang.CARD_UNAUTHORIZED)
-            countdown(TIMEOUT_SEC)
-        else:
-            try:
-                callbacks.card_authorized(uid, username)
-            except NameError:
-                logging.debug("No callback defined for event card_authorized")
-            except TypeError:
-                logging.exception(
-                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                )
-            price_once, price_minute = session.get_rate(PRICE_ONCE, PRICE_MINUTE)
-            if price_once is None:
-                price_once = PRICE_ONCE  # Fallback to defaults
-            if price_minute is None:
-                price_minute = PRICE_MINUTE  # Fallback to defaults
-            if session.can_create_session():
-                display_text(lang.LOGIN)
-                # Reset button states
-                do_cancel = False
-                do_confirm = False
-                set_button_leds(True, True)
-                while machine_is_on:
-                    if do_cancel:
-                        logging.debug("Login was cancelled")
-                        break
-                    elif do_confirm:
-                        set_button_leds(False, True)
-                        if session.create_session(PRICE_ONCE, PRICE_MINUTE):
-                            try:
-                                callbacks.user_login(uid, username)
-                            except NameError:
-                                logging.debug(
-                                    "No callback defined for event user_login"
-                                )
-                            except TypeError:
-                                logging.exception(
-                                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                                )
-                            if notify is not None:
-                                notify.setLoggedIn(True)
-                            if job_is_running:
-                                if job_started == 0:
-                                    job_started = time.time()
-                                if job_active:  # still set from last session
-                                    try:
-                                        callbacks.job_resume(uid, username)
-                                    except NameError:
-                                        logging.debug(
-                                            "No callback defined for event job_resume"
-                                        )
-                                    except TypeError:
-                                        logging.exception(
-                                            "Your callback may be malformed or outdated as probably the parameters mismatch"
-                                        )
-                            else:
-                                job_active = False
-                            logging.info("Machine is unlocked by %d", uid)
-                            unlock_machine()
-                            last_state_change = time.time()
-                            break
-                        else:
-                            try:
-                                callbacks.user_login_failed(uid, username)
-                            except NameError:
-                                logging.debug(
-                                    "No callback defined for event user_login_failed"
-                                )
-                            except TypeError:
-                                logging.exception(
-                                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                                )
-                            break
-                            display_text(lang.LOGIN_FAILED)
-                            countdown(TIMEOUT_SEC)
-                    time.sleep(0.3)
-            else:
-                logging.info("Credit of %d is too low to use machine", uid)
-                try:
-                    callbacks.credit_too_low(uid, username)
-                except NameError:
-                    logging.debug("No callback defined for event credit_too_low")
-                except TypeError:
-                    logging.exception(
-                        "Your callback may be malformed or outdated as probably the parameters mismatch"
-                    )
-                display_text(lang.CREDIT_TOO_LOW)
-                countdown(TIMEOUT_SEC)
+        if check_access(session, access) and confirm_login(session):
+            start_session()
+            return session
+    return None
 
-    # Reset button state to not logout user immediately again after potentially successful login
+
+def update_remaining_time(session):
+    global time_remaining, warning_sent
+    if OVERRIDE:
+        if time_remaining == -1:
+            time_remaining = 999
+            if notify is not None:
+                notify.setRemaining(time_remaining)
+            display_text(lang.LOGGED_IN)
+        return
+
+    remaining = session.get_remaining_time()
+    if time_remaining == remaining:
+        return
+    if notify is not None:
+        notify.setRemaining(remaining)
+    time_remaining = remaining
+    display_text(lang.LOGGED_IN)
+    if time_remaining < 2:
+        set_alarm(1)
+    elif time_remaining <= 10:
+        set_alarm(time.time() % 10 < 1)
+    else:
+        set_alarm(0)
+    set_red_led((time_remaining < 10) & ((time.time() % 2) < 1))
+    if time_remaining < LOW_CREDIT_MINUTES:
+        if not warning_sent:
+            run_callback("credit_low_warning", uid, username)
+            warning_sent = True
+    else:
+        warning_sent = False
+
+
+def update_job_state():
+    global job_active, job_started, last_state_change
+    if job_active == job_is_running:
+        last_state_change = time.time()  # reset debounce timer
+        time.sleep(0.3)  # Reduce CPU load by fewer executions
+        return
+
+    # The state signal may trigger when switching the machine off.
+    if last_state_change + STATE_DEBOUNCE_TIME < time.time():
+        job_active = not job_active
+        if notify is not None:
+            notify.setState(job_active)
+        if job_active:
+            logging.debug("Job started")
+            job_started = time.time()
+            run_callback("job_start", uid, username)
+        else:
+            logging.debug("Job ended")
+            run_callback("job_end", uid, username, time.time() - job_started)
+        last_state_change = time.time()
+
+
+def monitor_session(session):
+    global do_cancel, time_remaining
+    # Don't log out immediately after a successful login.
     do_cancel = False
     if OVERRIDE and machine_is_on:
         unlock_machine()
     time_remaining = -1
     while (session_active or OVERRIDE) and machine_is_on:
-        if not OVERRIDE:
-            rem = session.get_remaining_time()
-            if time_remaining != rem:
-                if notify is not None:
-                    notify.setRemaining(rem)
-                time_remaining = rem
-                display_text(lang.LOGGED_IN)
-                if time_remaining < 2:
-                    set_alarm(1)
-                elif time_remaining <= 10:
-                    set_alarm(time.time() % 10 < 1)
-                else:
-                    set_alarm(0)
-                set_red_led((time_remaining < 10) & ((time.time() % 2) < 1))
-                if time_remaining < LOW_CREDIT_MINUTES:
-                    if not warning_sent:
-                        try:
-                            callbacks.credit_low_warning(uid, username)
-                        except NameError:
-                            logging.debug(
-                                "No callback defined for event credit_low_warning"
-                            )
-                        except TypeError:
-                            logging.exception(
-                                "Your callback may be malformed or outdated as probably the parameters mismatch"
-                            )
-                        warning_sent = True
-                else:
-                    warning_sent = False
-        elif time_remaining == -1:
-            time_remaining = 999
-            if notify is not None:
-                notify.setRemaining(time_remaining)
-            display_text(lang.LOGGED_IN)
+        update_remaining_time(session)
         set_yellow_led(job_active & ((time.time() % 2) < 1))
 
         if not OVERRIDE and not session.extend_session():
             logging.debug("Could not extend session")
             session.end_session()
             lock_machine()
-            try:
-                if job_active:
-                    callbacks.credit_runout_interrupt(
-                        uid, username, time.time() - job_started
-                    )
-                else:
-                    callbacks.credit_runout(uid, username)
-            except NameError:
-                logging.debug(
-                    "No callback defined for event credit_runout or credit_runout_interrupt"
+            if job_active:
+                run_callback(
+                    "credit_runout_interrupt", uid, username, time.time() - job_started
                 )
-            except TypeError:
-                logging.exception(
-                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                )
+            else:
+                run_callback("credit_runout", uid, username)
         elif not machine_is_on:
             logging.debug("Logout due to turning off the machine")
-            session.end_session()
+            if not OVERRIDE:
+                session.end_session()
             lock_machine()
-            try:
-                callbacks.machine_turn_off()
-            except NameError:
-                logging.debug("No callback defined for event machine_turn_off")
-            except TypeError:
-                logging.exception(
-                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                )
+            run_callback("machine_turn_off")
         elif do_cancel and not OVERRIDE:
             logging.debug("Manual logout triggered")
             session.end_session()
             lock_machine()
-            try:
-                callbacks.user_logout(uid, username)
-            except NameError:
-                logging.debug("No callback defined for event user_logout")
-            except TypeError:
-                logging.exception(
-                    "Your callback may be malformed or outdated as probably the parameters mismatch"
-                )
-        elif job_active != job_is_running:
-            # Manual debouncing as the state signal may trigger when switching the machine off
-            if last_state_change + STATE_DEBOUNCE_TIME < time.time():
-                job_active = not job_active
-                if notify is not None:
-                    notify.setState(job_active)
-                if job_active:
-                    logging.debug("Job started")
-                    job_started = time.time()
-                    try:
-                        callbacks.job_start(uid, username)
-                    except NameError:
-                        logging.debug("No callback defined for event job_start")
-                    except TypeError:
-                        logging.exception(
-                            "Your callback may be malformed or outdated as probably the parameters mismatch"
-                        )
-                else:
-                    logging.debug("Job ended")
-                    try:
-                        callbacks.job_end(uid, username, time.time() - job_started)
-                    except NameError:
-                        logging.debug("No callback defined for event job_end")
-                    except TypeError:
-                        logging.exception(
-                            "Your callback may be malformed or outdated as probably the parameters mismatch"
-                        )
-                last_state_change = time.time()
+            run_callback("user_logout", uid, username)
         else:
-            last_state_change = time.time()  # reset debounce timer
-            time.sleep(0.3)  # Reduce CPU load by fewer executions
+            update_job_state()
+
     if session_active and not machine_is_on and not OVERRIDE:
-        # The loop condition ends the loop as soon as the machine is switched off,
-        # before the in-loop power-off branch can run, so end the session here.
+        # Power may have dropped between iterations, before the in-loop check.
         logging.debug("Logout due to turning off the machine")
         session.end_session()
-        try:
-            callbacks.machine_turn_off()
-        except NameError:
-            logging.debug("No callback defined for event machine_turn_off")
-        except TypeError:
-            logging.exception(
-                "Your callback may be malformed or outdated as probably the parameters mismatch"
-            )
+        run_callback("machine_turn_off")
     lock_machine()
+
+
+while True:
+    wait_for_power()
+    session = wait_for_login()
+    monitor_session(session)
